@@ -9,10 +9,12 @@ import {
 } from "../../contracts/data/officerContracts";
 import type { OfficerTrackedActivityItem } from "./OfficerActivityTrackerView";
 import {
-  calculateDelayDays,
   defaultStageTracking,
   effectiveTargetDate,
   latestReachedRoadmapStage,
+  resolveActivityDelayDays,
+  resolveRoadmapStageDelays,
+  resolveTrackerCurrentStage,
   type ActivityStageStatus,
   type ActivityStageTracking,
   type OfficerActivityTrackingRecord,
@@ -101,8 +103,17 @@ export function ActivityTrackingDetailView({
     };
   }, []);
 
+  const todayIso = new Date().toISOString().slice(0, 10);
   const overallStatus = detailOverallStatus(item, record, roadmap);
   const activeStageName = detailCurrentStageName(item, record, roadmap);
+  const statusStageName = detailStatusStageName(item, record, roadmap);
+  const activeDelay = resolveActivityDelayDays(
+    roadmap,
+    (stage) => trackingForStage(record, stage, item),
+    item.activity.status,
+    overallStatus,
+    todayIso,
+  );
   const activityForm = item.activity.details?.form;
   const progress = detailStageProgress(item, record, roadmap);
   const projectActivityHref =
@@ -386,7 +397,7 @@ export function ActivityTrackingDetailView({
             icon={<Activity className="h-4 w-4" />}
             title="Execution Summary"
           />
-          <div className="grid gap-5 p-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_minmax(0,1fr)_minmax(18rem,2fr)]">
+          <div className="grid gap-5 p-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.2fr)_minmax(0,1fr)_minmax(18rem,2fr)]">
             <div className="border-l-2 border-[#8db7a6] pl-3">
               <p className="text-[9px] font-semibold uppercase tracking-[0.06em] text-slate-500">
                 Overall Status
@@ -395,10 +406,28 @@ export function ActivityTrackingDetailView({
                 className="mt-2 text-xs"
                 label={
                   isFinallyApprovedPlan(item.plan)
-                    ? activeStageName
+                    ? statusStageName
                     : overallStatus
                 }
               />
+            </div>
+            <div className="border-l-2 border-slate-200 pl-3">
+              <p className="text-[9px] font-semibold uppercase tracking-[0.06em] text-slate-500">
+                Delay Status
+              </p>
+              <div className="mt-2">
+                {roadmap.length === 0 ? (
+                  <span className="text-xs font-semibold text-slate-400">—</span>
+                ) : activeDelay > 0 ? (
+                  <span className="inline-block rounded-md border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-800">
+                    {activeDelay}d delayed
+                  </span>
+                ) : (
+                  <span className="inline-block rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                    On schedule
+                  </span>
+                )}
+              </div>
             </div>
             <div className="border-l-2 border-slate-200 pl-3">
               <p className="text-[9px] font-semibold uppercase tracking-[0.06em] text-slate-500">
@@ -732,92 +761,115 @@ function RoadmapTrackingSection({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200">
-              {roadmap.map((stage, index) => {
-                const tracking = trackingForStage(record, stage, item);
-                const canSelect = canSelectRoadmapStage(
-                  roadmap,
-                  eligibilityRecord,
-                  item,
+              {resolveRoadmapStageDelays(roadmap, (stg) =>
+                trackingForStage(record, stg, item),
+              ).stages.map(
+                (
+                  {
+                    delayDays: delay,
+                    originalDate: original,
+                    stage,
+                    status,
+                    targetDate: target,
+                    tracking,
+                  },
                   index,
-                );
-                const original = dateFromRoadmap(stage);
-                const target = effectiveTargetDate(original, tracking);
-                const delay = calculateDelayDays(original, tracking);
-                const selected = stage.name === selectedStage?.name;
-                const isNotApplicable =
-                  stage.notApplicable || tracking.status === "Not Applicable";
-                return (
-                  <tr
-                    className={
-                      selected
-                        ? "bg-[#f2f8f5] text-xs text-slate-700"
-                        : "text-xs text-slate-700 hover:bg-slate-50"
-                    }
-                    key={stage.name}
-                  >
-                    <td className="px-4 py-3">
-                      <p className="font-semibold leading-5 text-[#10243f]">
-                        {stage.name}
-                      </p>
-                      {tracking.revisions.length > 0 && !isNotApplicable ? (
-                        <span className="mt-1 inline-flex rounded bg-[#eef2ff] px-1.5 py-0.5 text-[9px] font-semibold text-[#475569]">
-                          R{tracking.revisions.length}
-                        </span>
-                      ) : null}
-                    </td>
-                    <td className="px-4 py-3">
-                      {isNotApplicable ? (
-                        <span className="text-slate-400 font-medium text-xs">
-                          N/A
-                        </span>
-                      ) : (
-                        <LockedDateValue date={original} />
-                      )}
-                    </td>
-                    <td className="px-4 py-3">
-                      {isNotApplicable ? (
-                        <span className="text-slate-400 font-medium text-xs">
-                          N/A
-                        </span>
-                      ) : (
-                        <DateValue
-                          date={target}
-                          revised={tracking.revisions.length > 0}
+                ) => {
+                  const canSelect = canSelectRoadmapStage(
+                    roadmap,
+                    eligibilityRecord,
+                    item,
+                    index,
+                  );
+                  const selected = stage.name === selectedStage?.name;
+                  const isNotApplicable = status === "Not Applicable";
+                  const isCompleted = status === "Completed";
+                  return (
+                    <tr
+                      className={
+                        selected
+                          ? "bg-[#f2f8f5] text-xs text-slate-700"
+                          : "text-xs text-slate-700 hover:bg-slate-50"
+                      }
+                      key={stage.name}
+                    >
+                      <td className="px-4 py-3">
+                        <p className="font-semibold leading-5 text-[#10243f]">
+                          {stage.name}
+                        </p>
+                        {tracking.revisions.length > 0 && !isNotApplicable ? (
+                          <span className="mt-1 inline-flex rounded bg-[#eef2ff] px-1.5 py-0.5 text-[9px] font-semibold text-[#475569]">
+                            R{tracking.revisions.length}
+                          </span>
+                        ) : null}
+                      </td>
+                      <td className="px-4 py-3">
+                        {isNotApplicable ? (
+                          <span className="text-slate-400 font-medium text-xs">
+                            N/A
+                          </span>
+                        ) : (
+                          <LockedDateValue date={original} />
+                        )}
+                      </td>
+                      <td className="px-4 py-3">
+                        {isNotApplicable ? (
+                          <span className="text-slate-400 font-medium text-xs">
+                            N/A
+                          </span>
+                        ) : (
+                          <DateValue
+                            date={target}
+                            revised={tracking.revisions.length > 0}
+                          />
+                        )}
+                      </td>
+                      <td className="px-4 py-3">
+                        {isNotApplicable ? (
+                          <span className="text-slate-400 text-xs">—</span>
+                        ) : (
+                          <DateValue
+                            date={tracking.actualDate ?? emptyDate()}
+                          />
+                        )}
+                      </td>
+                      <td className="px-4 py-3">
+                        <StatusText
+                          className="text-[9px]"
+                          label={tracking.status}
                         />
-                      )}
-                    </td>
-                    <td className="px-4 py-3">
-                      {isNotApplicable ? (
-                        <span className="text-slate-400 text-xs">—</span>
-                      ) : (
-                        <DateValue date={tracking.actualDate ?? emptyDate()} />
-                      )}
-                    </td>
-                    <td className="px-4 py-3">
-                      <StatusText
-                        className="text-[9px]"
-                        label={tracking.status}
-                      />
-                    </td>
-                    <td className="px-4 py-3 text-center">
-                      {isNotApplicable || delay === null ? (
-                        <span className="text-slate-400">—</span>
-                      ) : delay > 0 ? (
-                        <span className="font-semibold text-[#b42318]">
-                          {delay}d
-                        </span>
-                      ) : (
-                        <span className="font-semibold text-[#047857]">0d</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-center">
-                      <input
-                        aria-label={`Select ${stage.name} for status update`}
-                        checked={selectedStageName === stage.name}
-                        className="h-4 w-4 accent-[#00843D] disabled:cursor-not-allowed disabled:opacity-40"
-                        disabled={!canSelect}
-                        onChange={(event) =>
-                          setSelectedStageName(
+                      </td>
+                      <td className="px-4 py-3 text-center">
+                        {isNotApplicable || delay === null ? (
+                          <span className="text-slate-400">—</span>
+                        ) : isCompleted ? (
+                          delay > 0 ? (
+                            <span className="text-[11px] font-medium text-slate-500">
+                              {delay}d late
+                            </span>
+                          ) : (
+                            <span className="font-semibold text-[#047857]">
+                              0d
+                            </span>
+                          )
+                        ) : delay > 0 ? (
+                          <span className="font-semibold text-[#b42318]">
+                            {delay}d
+                          </span>
+                        ) : (
+                          <span className="font-semibold text-[#047857]">
+                            0d
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-center">
+                        <input
+                          aria-label={`Select ${stage.name} for status update`}
+                          checked={selectedStageName === stage.name}
+                          className="h-4 w-4 accent-[#00843D] disabled:cursor-not-allowed disabled:opacity-40"
+                          disabled={!canSelect}
+                          onChange={(event) =>
+                            setSelectedStageName(
                             event.target.checked ? stage.name : "",
                           )
                         }
@@ -901,6 +953,23 @@ function detailCurrentStageName(
 ) {
   if (roadmap.length === 0) return item.activity.currentStage || "Not started";
 
+  return resolveTrackerCurrentStage(
+    {
+      currentStage: item.activity.currentStage,
+      status: item.activity.status,
+      details: { roadmap },
+    },
+    (stage) => trackingForStage(record, stage, item),
+  ).name;
+}
+
+function detailStatusStageName(
+  item: OfficerTrackedActivityItem,
+  record: OfficerActivityTrackingRecord,
+  roadmap: readonly ProcurementActivityRoadmapStage[],
+) {
+  if (roadmap.length === 0) return item.activity.currentStage || "Not started";
+
   if (isFinallyApprovedPlan(item.plan)) {
     const reachedStage = latestReachedRoadmapStage(
       roadmap,
@@ -912,36 +981,7 @@ function detailCurrentStageName(
     if (reachedStage) return reachedStage.name;
   }
 
-  const inProgress = roadmap.find(
-    (stage) => trackingForStage(record, stage, item).status === "In Progress",
-  );
-  if (inProgress) return inProgress.name;
-
-  const declared = roadmap.find(
-    (stage) => stage.name === item.activity.currentStage,
-  );
-  if (
-    declared &&
-    !["Completed", "Not Applicable"].includes(
-      trackingForStage(record, declared, item).status,
-    )
-  ) {
-    return declared.name;
-  }
-
-  const firstIncomplete = roadmap.find(
-    (stage) =>
-      !["Completed", "Not Applicable"].includes(
-        trackingForStage(record, stage, item).status,
-      ),
-  );
-  if (firstIncomplete) return firstIncomplete.name;
-
-  return (
-    [...roadmap].reverse().find((stage) => !stage.notApplicable)?.name ??
-    roadmap[roadmap.length - 1]?.name ??
-    "Completed"
-  );
+  return detailCurrentStageName(item, record, roadmap);
 }
 
 function isFinallyApprovedPlan(itemPlan: OfficerTrackedActivityItem["plan"]) {
@@ -983,12 +1023,12 @@ function detailOverallStatus(
     return "Contracted";
   }
 
-  const isDelayed = roadmap.some((stage) => {
-    const tracking = trackingForStage(record, stage, item);
-    if (["Completed", "Not Applicable"].includes(tracking.status)) return false;
-    return (calculateDelayDays(dateFromRoadmap(stage), tracking) ?? 0) > 0;
-  });
-  if (isDelayed || item.activity.status === "Delayed") return "Delayed";
+  const activeDelay = resolveActivityDelayDays(
+    roadmap,
+    (stage) => trackingForStage(record, stage, item),
+    item.activity.status,
+  );
+  if (activeDelay > 0 || item.activity.status === "Delayed") return "Delayed";
 
   if (
     progress.percent > 0 ||
@@ -1103,9 +1143,14 @@ function StageEditor({
   stage: ProcurementActivityRoadmapStage;
   tracking: ActivityStageTracking;
 }) {
-  const originalDate = dateFromRoadmap(stage);
-  const targetDate = effectiveTargetDate(originalDate, tracking);
-  const delay = calculateDelayDays(originalDate, tracking);
+  const resolvedStageDelay = resolveRoadmapStageDelays(roadmap, (entry) =>
+    entry.name === stage.name ? tracking : trackingForStage(record, entry, item),
+  ).stages.find((entry) => entry.stage.name === stage.name);
+  const originalDate = resolvedStageDelay?.originalDate ?? dateFromRoadmap(stage);
+  const targetDate =
+    resolvedStageDelay?.targetDate ??
+    effectiveTargetDate(originalDate, tracking);
+  const delay = resolvedStageDelay?.delayDays ?? null;
   const [stageError, setStageError] = useState("");
   const [revisionError, setRevisionError] = useState("");
   const [revisionReason, setRevisionReason] = useState("");
@@ -1224,13 +1269,27 @@ function StageEditor({
           <MiniDate label="Current Target" value={targetDate} />
         </div>
         <p
-          className={`mt-2 text-[10px] font-semibold ${delay && delay > 0 ? "text-rose-700" : "text-emerald-700"}`}
+          className={`mt-2 text-[10px] font-semibold ${
+            tracking.status === "Not Applicable" || delay === null
+              ? "text-slate-500"
+              : delay > 0
+                ? tracking.status === "Completed"
+                  ? "text-slate-600"
+                  : "text-rose-700"
+                : "text-emerald-700"
+          }`}
         >
-          {delay === null
-            ? "Delay unavailable"
-            : delay > 0
-              ? `${delay} calendar days delayed`
-              : "On target"}
+          {tracking.status === "Not Applicable"
+            ? "Not Applicable"
+            : delay === null
+              ? tracking.status === "Not Started"
+                ? "Awaiting prior stage completion"
+                : "Delay unavailable"
+              : delay > 0
+                ? tracking.status === "Completed"
+                  ? `Completed ${delay} calendar days past target`
+                  : `${delay} calendar days delayed`
+                : "On target"}
         </p>
       </div>
 

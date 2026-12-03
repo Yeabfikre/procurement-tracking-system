@@ -25,13 +25,14 @@ import {
   ChevronDown,
 } from "lucide-react";
 import {
-  calculateDelayDays,
-  defaultStageTracking,
   createInitialActivityTrackingRecord,
-  effectiveTargetDate,
+  defaultStageTracking,
   findActivityTrackingRecord,
   OFFICER_ACTIVITY_TRACKING_STORAGE_KEY,
   parseActivityTrackingRecords,
+  resolveActivityDelayDays,
+  resolveRoadmapStageDelays,
+  resolveTrackerCurrentStage,
   type ActivityStageTracking,
   type OfficerActivityTrackingRecord,
 } from "../data/officerActivityTracking";
@@ -496,74 +497,12 @@ function trackedActivityIdentity(item: DirectorTrackedActivityItem) {
   ].join("::");
 }
 
-function trackerCurrentStage(
+function trackerClosedStatus(
   item: DirectorTrackedActivityItem,
-  todayIso = new Date().toISOString().slice(0, 10),
-) {
-  const roadmap = item.activity.details?.roadmap ?? [];
-
-  if (roadmap.length === 0) {
-    return {
-      delayDays: null,
-      name: item.activity.currentStage,
-      originalDate: { ethiopian: "", gregorian: "" },
-      status:
-        item.activity.status === "Completed"
-          ? "Completed"
-          : item.activity.status === "Not Started"
-            ? "Not Started"
-            : "In Progress",
-      targetDate: { ethiopian: "", gregorian: "" },
-    };
-  }
-
-  const inProgressStage = roadmap.find(
-    (stage) => resolvedStageTracking(item, stage).status === "In Progress",
-  );
-  const declaredStage = roadmap.find(
-    (stage) => stage.name === item.activity.currentStage,
-  );
-  const usableDeclaredStage =
-    declaredStage &&
-    !["Completed", "Not Applicable"].includes(
-      resolvedStageTracking(item, declaredStage).status,
-    )
-      ? declaredStage
-      : undefined;
-  const firstIncompleteStage = roadmap.find(
-    (stage) =>
-      !["Completed", "Not Applicable"].includes(
-        resolvedStageTracking(item, stage).status,
-      ),
-  );
-  const selectedStage =
-    inProgressStage ??
-    usableDeclaredStage ??
-    firstIncompleteStage ??
-    [...roadmap].reverse().find((stage) => !stage.notApplicable) ??
-    roadmap[roadmap.length - 1];
-
-  const tracking = resolvedStageTracking(item, selectedStage);
-  const originalDate = {
-    ethiopian: selectedStage.ethiopianDate || "",
-    gregorian: selectedStage.gregorianDate || "",
-  };
-
-  return {
-    delayDays: calculateDelayDays(originalDate, tracking, todayIso),
-    name: selectedStage.name,
-    originalDate,
-    status: tracking.status,
-    targetDate: effectiveTargetDate(originalDate, tracking),
-  };
-}
-
-function trackerDisplayStatus(
-  item: DirectorTrackedActivityItem,
-  todayIso = new Date().toISOString().slice(0, 10),
-): TrackerDisplayStatus {
+): "Completed" | "Terminated" | undefined {
   if (
     item.tracking.processStatus === "Canceled" ||
+    item.activity.status === "Cancelled" ||
     hasCompletedRoadmapStage(item, "contract termination")
   ) {
     return "Terminated";
@@ -576,6 +515,38 @@ function trackerDisplayStatus(
     hasCompletedRoadmapStage(item, "contract completion")
   ) {
     return "Completed";
+  }
+
+  return undefined;
+}
+
+export function trackerCurrentStage(
+  item: DirectorTrackedActivityItem,
+  todayIso = new Date().toISOString().slice(0, 10),
+) {
+  const resolved = resolveTrackerCurrentStage(
+    item.activity,
+    (stage) => resolvedStageTracking(item, stage),
+    todayIso,
+    trackerClosedStatus(item),
+  );
+
+  return {
+    delayDays: resolved.activeDelayDays,
+    name: resolved.name,
+    originalDate: resolved.originalDate,
+    status: resolved.status,
+    targetDate: resolved.targetDate,
+  };
+}
+
+export function trackerDisplayStatus(
+  item: DirectorTrackedActivityItem,
+  todayIso = new Date().toISOString().slice(0, 10),
+): TrackerDisplayStatus {
+  const closedStatus = trackerClosedStatus(item);
+  if (closedStatus) {
+    return closedStatus;
   }
 
   if (
@@ -608,7 +579,14 @@ function trackerIsDueSoon(
   todayIso = new Date().toISOString().slice(0, 10),
 ) {
   const status = trackerDisplayStatus(item, todayIso);
-  if (status !== "In Progress" && status !== "Not Started") return false;
+  if (
+    status === "Completed" ||
+    status === "Terminated" ||
+    status === "Delayed" ||
+    (trackerMaximumActiveDelay(item, todayIso) ?? 0) > 0
+  ) {
+    return false;
+  }
 
   const target = trackerCurrentStage(item, todayIso).targetDate.gregorian;
   if (!target) return false;
@@ -654,30 +632,19 @@ function resolvedStageTracking(
   );
 }
 
-function trackerMaximumActiveDelay(
+export function trackerMaximumActiveDelay(
   item: DirectorTrackedActivityItem,
   todayIso: string,
 ) {
-  const delays = (item.activity.details?.roadmap ?? [])
-    .map((stage) => {
-      const tracking = resolvedStageTracking(item, stage);
-      if (["Completed", "Not Applicable"].includes(tracking.status)) {
-        return 0;
-      }
-      return (
-        calculateDelayDays(
-          {
-            ethiopian: stage.ethiopianDate || "",
-            gregorian: stage.gregorianDate || "",
-          },
-          tracking,
-          todayIso,
-        ) ?? 0
-      );
-    })
-    .filter((delay) => delay > 0);
+  const maxDelay = resolveActivityDelayDays(
+    item.activity.details?.roadmap ?? [],
+    (stage) => resolvedStageTracking(item, stage),
+    item.activity.status,
+    trackerClosedStatus(item),
+    todayIso,
+  );
 
-  return delays.length > 0 ? Math.max(...delays) : null;
+  return maxDelay > 0 ? maxDelay : null;
 }
 
 function hasCompletedRoadmapStage(
@@ -798,7 +765,9 @@ function DirectorActivityTrackerList({
       const status = trackerDisplayStatus(item, todayIso);
       const stage = trackerCurrentStage(item, todayIso);
       const dueSoon = trackerIsDueSoon(item, todayIso);
-      const delayed = status === "Delayed";
+      const delayed =
+        status === "Delayed" ||
+        (trackerMaximumActiveDelay(item, todayIso) ?? 0) > 0;
       const officers = item.project.assignedOfficers ?? [];
       const org =
         item.plan.organizationRegion?.trim() ||
@@ -844,7 +813,7 @@ function DirectorActivityTrackerList({
           (delayStatus === "due-soon" && dueSoon) ||
           (delayStatus === "on-schedule" && !delayed && !dueSoon)) &&
         (quickFilter === "all" ||
-          (quickFilter === "delayed" && status === "Delayed") ||
+          (quickFilter === "delayed" && delayed) ||
           (quickFilter === "due-soon" && dueSoon) ||
           (quickFilter === "in-progress" && status === "In Progress") ||
           (quickFilter === "completed" && status === "Completed"))
@@ -891,7 +860,9 @@ function DirectorActivityTrackerList({
     (item) => trackerDisplayStatus(item, todayIso) === "Completed",
   ).length;
   const delayedCount = items.filter(
-    (item) => trackerDisplayStatus(item, todayIso) === "Delayed",
+    (item) =>
+      trackerDisplayStatus(item, todayIso) === "Delayed" ||
+      (trackerMaximumActiveDelay(item, todayIso) ?? 0) > 0,
   ).length;
   const inProgressCount = items.filter(
     (item) => trackerDisplayStatus(item, todayIso) === "In Progress",
@@ -1291,6 +1262,8 @@ function DirectorActivityTrackerList({
               {visibleItems.length > 0 ? (
                 visibleItems.map((item, idx) => {
                   const stage = trackerCurrentStage(item, todayIso);
+                  const activeDelay =
+                    trackerMaximumActiveDelay(item, todayIso) ?? 0;
                   const progress = trackerStageProgress(item);
                   const officerName =
                     item.project.assignedOfficers?.[0] || "Unassigned";
@@ -1371,9 +1344,9 @@ function DirectorActivityTrackerList({
                         </p>
                       </td>
                       <td className="py-3.5 px-4 text-center">
-                        {stage.delayDays && stage.delayDays > 0 ? (
+                        {activeDelay > 0 ? (
                           <span className="inline-block px-2.5 py-0.5 rounded-md text-[11px] font-medium border bg-rose-50 text-rose-800 border-rose-200">
-                            {stage.delayDays}d delayed
+                            {activeDelay}d delayed
                           </span>
                         ) : (
                           <span className="inline-block px-2.5 py-0.5 rounded-md text-[11px] font-medium border bg-emerald-50 text-emerald-800 border-emerald-200">
@@ -1493,8 +1466,14 @@ function DirectorActivityDetailView({
   >("overview");
   const todayIso = new Date().toISOString().slice(0, 10);
   const stage = trackerCurrentStage(item, todayIso);
+  const activeDelay = trackerMaximumActiveDelay(item, todayIso) ?? 0;
   const progress = trackerStageProgress(item);
   const roadmap = item.activity.details?.roadmap ?? [];
+  const resolvedRoadmap = resolveRoadmapStageDelays(
+    roadmap,
+    (stg) => resolvedStageTracking(item, stg),
+    todayIso,
+  );
   const form = item.activity.details?.form;
   const officerNames =
     (item.project.assignedOfficers ?? []).join(", ") || "Unassigned";
@@ -1717,13 +1696,30 @@ function DirectorActivityDetailView({
           </div>
 
           {/* Integrated Execution Status Bar */}
-          <div className="bg-slate-50 border-t border-slate-200/80 p-6 sm:p-7 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 text-xs">
+          <div className="bg-slate-50 border-t border-slate-200/80 p-6 sm:p-7 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-6 text-xs">
             <div className="space-y-1">
               <p className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
                 Overall Status
               </p>
               <div className="pt-1">
                 <StatusText className="text-xs" label={displayStatus} />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <p className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+                Delay Status
+              </p>
+              <div className="pt-1">
+                {activeDelay > 0 ? (
+                  <span className="inline-block px-2.5 py-0.5 rounded-md text-[11px] font-medium border bg-rose-50 text-rose-800 border-rose-200">
+                    {activeDelay}d delayed
+                  </span>
+                ) : (
+                  <span className="inline-block px-2.5 py-0.5 rounded-md text-[11px] font-medium border bg-emerald-50 text-emerald-800 border-emerald-200">
+                    On schedule
+                  </span>
+                )}
               </div>
             </div>
 
@@ -1800,113 +1796,117 @@ function DirectorActivityDetailView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 text-xs">
-                {roadmap.map((stg, i) => {
-                  const tracking = resolvedStageTracking(item, stg);
-                  const isNotApp = tracking.status === "Not Applicable";
-                  const isComp = tracking.status === "Completed";
-                  const targetDate = effectiveTargetDate(
+                {resolvedRoadmap.stages.map(
+                  (
                     {
-                      ethiopian: stg.ethiopianDate || "",
-                      gregorian: stg.gregorianDate || "",
+                      delayDays: delay,
+                      originalDate,
+                      stage: stg,
+                      status,
+                      targetDate,
+                      tracking,
                     },
-                    tracking,
-                  );
-                  const delay = calculateDelayDays(
-                    {
-                      ethiopian: stg.ethiopianDate || "",
-                      gregorian: stg.gregorianDate || "",
-                    },
-                    tracking,
-                    todayIso,
-                  );
+                    i,
+                  ) => {
+                    const isNotApp = status === "Not Applicable";
+                    const isComp = status === "Completed";
 
-                  return (
-                    <tr key={stg.name} className="hover:bg-slate-50">
-                      <td className="py-3.5 px-4 text-center font-semibold text-slate-400">
-                        {i + 1}
-                      </td>
-                      <td className="py-3.5 px-4 min-w-44 max-w-xs break-words">
-                        <p className="font-semibold text-slate-900 break-words">
-                          {stg.name}
-                        </p>
-                        {tracking.revisions.length > 0 && (
-                          <span className="mt-0.5 inline-block text-[11px] font-medium text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded-md border border-slate-200">
-                            R{tracking.revisions.length} Revised
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-3.5 px-4">
-                        {isNotApp ? (
-                          <span className="text-slate-400 font-medium">
-                            N/A
-                          </span>
-                        ) : (
-                          <>
-                            <p className="font-semibold text-slate-800">
+                    return (
+                      <tr key={stg.name} className="hover:bg-slate-50">
+                        <td className="py-3.5 px-4 text-center font-semibold text-slate-400">
+                          {i + 1}
+                        </td>
+                        <td className="py-3.5 px-4 min-w-44 max-w-xs break-words">
+                          <p className="font-semibold text-slate-900 break-words">
+                            {stg.name}
+                          </p>
+                          {tracking.revisions.length > 0 && (
+                            <span className="mt-0.5 inline-block text-[11px] font-medium text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded-md border border-slate-200">
+                              R{tracking.revisions.length} Revised
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          {isNotApp ? (
+                            <span className="text-slate-400 font-medium">
+                              N/A
+                            </span>
+                          ) : (
+                            <>
+                              <p className="font-semibold text-slate-800">
+                                {formatDualCalendarDate(
+                                  originalDate.gregorian,
+                                  originalDate.ethiopian,
+                                ) || "—"}
+                              </p>
+                            </>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          {isNotApp ? (
+                            <span className="text-slate-400 font-medium">
+                              N/A
+                            </span>
+                          ) : (
+                            <p className="font-semibold text-slate-900">
                               {formatDualCalendarDate(
-                                stg.gregorianDate,
-                                stg.ethiopianDate,
+                                targetDate.gregorian,
+                                targetDate.ethiopian,
                               ) || "—"}
                             </p>
-                          </>
-                        )}
-                      </td>
-                      <td className="py-3.5 px-4">
-                        {isNotApp ? (
-                          <span className="text-slate-400 font-medium">
-                            N/A
-                          </span>
-                        ) : (
-                          <p className="font-semibold text-slate-900">
-                            {formatDualCalendarDate(
-                              targetDate.gregorian,
-                              targetDate.ethiopian,
-                            ) || "—"}
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4 font-medium text-slate-800">
+                          {isNotApp
+                            ? "—"
+                            : tracking.actualDate?.gregorian
+                              ? formatDualCalendarDate(
+                                  tracking.actualDate.gregorian,
+                                  tracking.actualDate.ethiopian,
+                                ) || "—"
+                              : formatDualCalendarDate(
+                                  undefined,
+                                  tracking.actualDate?.ethiopian,
+                                ) ||
+                                formatDualCalendarDate(stg.actualDate) ||
+                                "—"}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <StatusText
+                            className="text-[10px]"
+                            label={tracking.status}
+                          />
+                        </td>
+                        <td className="py-3.5 px-4 text-center">
+                          {isNotApp || delay === null ? (
+                            <span className="text-slate-400">—</span>
+                          ) : isComp ? (
+                            delay > 0 ? (
+                              <span className="text-[11px] font-medium text-slate-500">
+                                {delay}d late
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )
+                          ) : delay > 0 ? (
+                            <span className="inline-block px-2 py-0.5 rounded-md text-[10px] font-medium border bg-rose-50 text-rose-800 border-rose-200">
+                              {delay}d delayed
+                            </span>
+                          ) : (
+                            <span className="inline-block px-2 py-0.5 rounded-md text-[10px] font-medium border bg-emerald-50 text-emerald-800 border-emerald-200">
+                              On schedule
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4 text-slate-600 max-w-xs break-words">
+                          <p className="break-words line-clamp-2">
+                            {tracking.remarks || "No officer notes recorded."}
                           </p>
-                        )}
-                      </td>
-                      <td className="py-3.5 px-4 font-medium text-slate-800">
-                        {isNotApp
-                          ? "—"
-                          : tracking.actualDate?.gregorian
-                            ? formatDualCalendarDate(
-                                tracking.actualDate.gregorian,
-                                tracking.actualDate.ethiopian,
-                              ) || "—"
-                            : formatDualCalendarDate(
-                                undefined,
-                                tracking.actualDate?.ethiopian,
-                              ) ||
-                              formatDualCalendarDate(stg.actualDate) ||
-                              "—"}
-                      </td>
-                      <td className="py-3.5 px-4">
-                        <StatusText
-                          className="text-[10px]"
-                          label={tracking.status}
-                        />
-                      </td>
-                      <td className="py-3.5 px-4 text-center">
-                        {delay === null || isComp || isNotApp ? (
-                          <span className="text-slate-400">—</span>
-                        ) : delay > 0 ? (
-                          <span className="inline-block px-2 py-0.5 rounded-md text-[10px] font-medium border bg-rose-50 text-rose-800 border-rose-200">
-                            {delay}d delayed
-                          </span>
-                        ) : (
-                          <span className="inline-block px-2 py-0.5 rounded-md text-[10px] font-medium border bg-emerald-50 text-emerald-800 border-emerald-200">
-                            On schedule
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-3.5 px-4 text-slate-600 max-w-xs break-words">
-                        <p className="break-words line-clamp-2">
-                          {tracking.remarks || "No officer notes recorded."}
-                        </p>
-                      </td>
-                    </tr>
-                  );
-                })}
+                        </td>
+                      </tr>
+                    );
+                  },
+                )}
               </tbody>
             </table>
           </div>

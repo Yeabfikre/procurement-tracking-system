@@ -13,18 +13,39 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { fetchProjects } from "@/lib/projectsApi";
+import { fetchPlans } from "@/lib/plansApi";
 import { fetchActivities } from "@/lib/activitiesApi";
 import { fetchOfficers } from "@/lib/lookupsApi";
 import {
   PhaseDelayBreakdownModal,
-  calculateRealActivityDelay,
-  computePhaseMetrics,
 } from "@/features/projects/components/PhaseDelayBreakdownModal";
+import {
+  readLocalActivityTrackingRecords,
+  resolveBackendActivityDelaySummary,
+} from "@/features/activity-tracker/data/officerActivityTracking";
 
 // Module-level cache to avoid redundant API calls on sidebar navigation
 let _cachedWorkloadData: OfficerWorkloadSummary[] | null = null;
 let _cacheTimestamp = 0;
-const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const CACHE_TTL_MS = 10 * 1000; // 10 seconds
+
+const EXECUTION_PLAN_STATUSES = new Set([
+  "APPROVED",
+  "FINALLY_APPROVED",
+  "MANAGEMENT_APPROVED",
+  "UPDATE_REQUESTED",
+]);
+const FINISHED_ACTIVITY_STATUSES = new Set([
+  "COMPLETED",
+  "CANCELLED",
+  "CANCELED",
+  "TERMINATED",
+]);
+
+export function invalidateOfficerWorkloadCache() {
+  _cachedWorkloadData = null;
+  _cacheTimestamp = 0;
+}
 
 interface OfficerWorkloadSummary {
   officerId: string;
@@ -83,24 +104,39 @@ export function DirectorOfficerWorkloadPanel() {
   useEffect(() => {
     let isMounted = true;
 
+    const handleInvalidated = () => {
+      invalidateOfficerWorkloadCache();
+    };
+    window.addEventListener("moa-pts:plans-invalidated", handleInvalidated);
+    window.addEventListener("storage", handleInvalidated);
+
     // Use cache if fresh enough to avoid redundant API calls on navigation
     if (_cachedWorkloadData && Date.now() - _cacheTimestamp < CACHE_TTL_MS) {
       setWorkloadData(_cachedWorkloadData);
       setLoading(false);
-      return;
+      return () => {
+        isMounted = false;
+        window.removeEventListener(
+          "moa-pts:plans-invalidated",
+          handleInvalidated,
+        );
+        window.removeEventListener("storage", handleInvalidated);
+      };
     }
 
     async function loadData() {
       try {
-        const [projectsRes, activitiesRes, officersRes] =
+        const [projectsRes, plansRes, activitiesRes, officersRes] =
           await Promise.allSettled([
             fetchProjects(),
+            fetchPlans(),
             fetchActivities(),
             fetchOfficers(),
           ]);
 
         const projects =
           projectsRes.status === "fulfilled" ? projectsRes.value : [];
+        const plans = plansRes.status === "fulfilled" ? plansRes.value : [];
         const activities =
           activitiesRes.status === "fulfilled" ? activitiesRes.value : [];
         const realOfficers =
@@ -222,7 +258,12 @@ export function DirectorOfficerWorkloadPanel() {
           projectOfficersMap.set(code, userIds);
         });
 
-        const now = Date.now();
+        const planStatusById = new Map<string, string>(
+          plans.map((plan: any) => [plan.id, String(plan.status || "")]),
+        );
+        const trackingRecords = readLocalActivityTrackingRecords();
+        const todayIso = new Date().toISOString().slice(0, 10);
+
         activities.forEach((act: any) => {
           const projCode = (
             act.plan?.project?.code ||
@@ -230,7 +271,32 @@ export function DirectorOfficerWorkloadPanel() {
             ""
           ).toUpperCase();
           const stages = act.stages || act.details?.roadmap || [];
-          const actDelay = calculateRealActivityDelay(stages);
+          const rawPlanStatus =
+            act.plan?.status ||
+            (act.planId ? planStatusById.get(act.planId) : undefined);
+          const isExecutionPlan =
+            !rawPlanStatus || EXECUTION_PLAN_STATUSES.has(String(rawPlanStatus));
+          const isFinishedActivity = FINISHED_ACTIVITY_STATUSES.has(
+            String(act.status || "").toUpperCase(),
+          );
+          const tracking = trackingRecords.find(
+            (tr) =>
+              (act.reference &&
+                tr.activityReference.trim().toLowerCase() ===
+                  act.reference.trim().toLowerCase()) ||
+              tr.activityReference.trim().toLowerCase() ===
+                String(act.id || "")
+                  .trim()
+                  .toLowerCase(),
+          );
+          const delaySummary =
+            isExecutionPlan && !isFinishedActivity
+              ? resolveBackendActivityDelaySummary(act, todayIso, tracking)
+              : null;
+          const actDelay =
+            delaySummary && !delaySummary.isClosed
+              ? delaySummary.activeDelayDays
+              : 0;
           // Credit the activity to its responsible officer (creator of the
           // activity, else of its plan). Crediting every project member made
           // all officers on a project show the same delays.
@@ -245,21 +311,17 @@ export function DirectorOfficerWorkloadPanel() {
             const summary = officerMap.get(offId);
             if (!summary) return;
             summary.totalActivitiesCount += 1;
-            if (actDelay > 0) {
+            if (actDelay > 0 && delaySummary) {
               summary.delayedActivitiesCount += 1;
               summary.totalDelayDays += actDelay;
-              const metrics = stages.map((st: any) =>
-                computePhaseMetrics(st, now),
-              );
-              const delayedMetric =
-                metrics.find((m: any) => (m.delayDays || 0) > 0) || metrics[0];
               summary.delayedItems.push({
                 activityRef: act.reference || act.id,
                 description: act.description || act.reference,
                 delayDays: actDelay,
-                stageName: delayedMetric?.name || "Procurement Stage",
+                stageName: delaySummary.blockingStageName,
                 delayReason:
-                  delayedMetric?.remarks || "Milestone target date exceeded",
+                  delaySummary.blockingStageRemarks ||
+                  "Milestone target date exceeded",
                 stages,
                 category: act.category || act.plan?.category,
                 method:
@@ -269,6 +331,10 @@ export function DirectorOfficerWorkloadPanel() {
               });
             }
           });
+        });
+
+        officerMap.forEach((summary) => {
+          summary.delayedItems.sort((a, b) => b.delayDays - a.delayDays);
         });
 
         // Build summaries from real mapped projects and activities
@@ -290,6 +356,11 @@ export function DirectorOfficerWorkloadPanel() {
     loadData();
     return () => {
       isMounted = false;
+      window.removeEventListener(
+        "moa-pts:plans-invalidated",
+        handleInvalidated,
+      );
+      window.removeEventListener("storage", handleInvalidated);
     };
   }, []);
 

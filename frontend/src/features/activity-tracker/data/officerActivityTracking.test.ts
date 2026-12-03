@@ -7,6 +7,9 @@ import {
   defaultStageTracking,
   effectiveTargetDate,
   parseActivityTrackingRecords,
+  resolveActivityDelayDays,
+  resolveRoadmapStageDelays,
+  resolveTrackerCurrentStage,
   upsertActivityTrackingRecord,
   type ActivityStageTracking,
 } from "./officerActivityTracking";
@@ -555,5 +558,224 @@ describe("defaultStageTracking", () => {
     expect(defaultStageTracking(act, roadmap[0]).status).toBe("Completed");
     expect(defaultStageTracking(act, roadmap[1]).status).toBe("In Progress");
     expect(defaultStageTracking(act, roadmap[2]).status).toBe("Not Started");
+  });
+});
+
+describe("resolveRoadmapStageDelays & resolveActivityDelayDays", () => {
+  const stage = (
+    name: string,
+    overrides: Partial<
+      NonNullable<ProcurementActivitySummary["details"]>["roadmap"][number]
+    > = {},
+  ): NonNullable<ProcurementActivitySummary["details"]>["roadmap"][number] => ({
+    allowNotApplicable: true,
+    days: "14",
+    ethiopianDate: "",
+    gregorianDate: "2026-08-01",
+    name,
+    notApplicable: false,
+    remarks: "",
+    ...overrides,
+  });
+
+  const roadmapActivity = (
+    currentStage: string,
+    roadmap: NonNullable<ProcurementActivitySummary["details"]>["roadmap"],
+  ): ProcurementActivitySummary => ({
+    ...completedActivity,
+    currentStage,
+    reference: "ACT-ROADMAP-TEST",
+    status: "In Progress",
+    details: {
+      ...completedActivity.details!,
+      roadmap,
+    },
+  });
+
+  it("reports delay only on the active/blocking stage and returns null for downstream unreached Not Started stages", () => {
+    const roadmap = [
+      stage("Draft Request for Quotations", {
+        gregorianDate: "2026-07-18",
+        status: "In Progress",
+      }),
+      stage("Specific Procurement Notice", {
+        gregorianDate: "",
+        notApplicable: true,
+        status: "Not Applicable",
+      }),
+      stage("Amendments to Request for Quotations", {
+        gregorianDate: "2026-07-24",
+        status: "Not Started",
+      }),
+      stage("Receive Quotations", {
+        gregorianDate: "2026-08-05",
+        status: "Not Started",
+      }),
+    ];
+    const act = roadmapActivity("Draft Request for Quotations", roadmap);
+    const tracking = createInitialActivityTrackingRecord(
+      "ETH-AGP2-2024",
+      "PLAN-1",
+      act,
+    );
+    const getTracking = (entry: (typeof roadmap)[number]) =>
+      tracking.stages.find((s) => s.stageName === entry.name) ??
+      defaultStageTracking(act, entry);
+
+    const resolved = resolveRoadmapStageDelays(
+      roadmap,
+      getTracking,
+      "2026-12-03",
+    );
+
+    expect(resolved.blockingIndex).toBe(0);
+    expect(resolved.maxActiveDelay).toBe(138);
+    expect(resolved.stages[0].delayDays).toBe(138);
+    expect(resolved.stages[0].activeDelayDays).toBe(138);
+    expect(resolved.stages[1].delayDays).toBeNull();
+    expect(resolved.stages[1].activeDelayDays).toBe(0);
+    expect(resolved.stages[2].delayDays).toBeNull();
+    expect(resolved.stages[2].activeDelayDays).toBe(0);
+    expect(resolved.stages[3].delayDays).toBeNull();
+    expect(resolved.stages[3].activeDelayDays).toBe(0);
+    expect(
+      resolveActivityDelayDays(
+        roadmap,
+        getTracking,
+        act.status,
+        undefined,
+        "2026-12-03",
+      ),
+    ).toBe(138);
+  });
+
+  it("accumulates overdue days against the first Not Started stage when no stage is In Progress yet", () => {
+    const roadmap = [
+      stage("Draft Request for Quotations", {
+        gregorianDate: "2026-07-18",
+        status: "NOT_STARTED",
+      }),
+      stage("Amendments to Request for Quotations", {
+        gregorianDate: "2026-07-24",
+        status: "NOT_STARTED",
+      }),
+    ];
+    const act = roadmapActivity("Draft Request for Quotations", roadmap);
+    const tracking = createInitialActivityTrackingRecord(
+      "ETH-AGP2-2024",
+      "PLAN-1",
+      act,
+    );
+
+    expect(tracking.stages[0].status).toBe("Not Started");
+    expect(tracking.stages[1].status).toBe("Not Started");
+
+    const resolved = resolveRoadmapStageDelays(
+      roadmap,
+      (entry) =>
+        tracking.stages.find((s) => s.stageName === entry.name) ??
+        defaultStageTracking(act, entry),
+      "2026-12-03",
+    );
+
+    expect(resolved.blockingIndex).toBe(0);
+    expect(resolved.stages[0].delayDays).toBe(138);
+    expect(resolved.stages[1].delayDays).toBeNull();
+    expect(resolved.maxActiveDelay).toBe(138);
+  });
+
+  it("ignores actualStartDate for completion comparison on incomplete IN_PROGRESS/DELAYED stages", () => {
+    const roadmap = [
+      stage("Preparation", {
+        actualEndDate: "2026-05-01",
+        gregorianDate: "2026-04-20",
+        plannedEndDate: "2026-05-01",
+        status: "COMPLETED",
+      }),
+      stage("Comparison of Quotations", {
+        actualStartDate: "2026-06-21",
+        gregorianDate: "2026-06-21",
+        plannedStartDate: "2026-06-21",
+        plannedEndDate: "2026-07-01",
+        status: "DELAYED",
+      }),
+      stage("Signed Contract", {
+        gregorianDate: "2026-07-15",
+        status: "NOT_STARTED",
+      }),
+    ];
+    const act = {
+      ...roadmapActivity("Comparison of Quotations", roadmap),
+      status: "Delayed" as const,
+    };
+    const tracking = createInitialActivityTrackingRecord(
+      "ETH-AGP2-2024",
+      "PLAN-1",
+      act,
+    );
+
+    expect(tracking.stages[1].status).toBe("In Progress");
+    expect(tracking.stages[1].actualDate).toBeUndefined();
+
+    const resolved = resolveRoadmapStageDelays(
+      roadmap,
+      (entry) =>
+        tracking.stages.find((s) => s.stageName === entry.name) ??
+        defaultStageTracking(act, entry),
+      "2026-12-03",
+    );
+
+    expect(resolved.stages[0].delayDays).toBe(0);
+    expect(resolved.stages[1].delayDays).toBe(165);
+    expect(resolved.stages[2].delayDays).toBeNull();
+    expect(resolved.maxActiveDelay).toBe(165);
+  });
+
+  it("compares completed stages against plannedEndDate/revisedEndDate instead of plannedStartDate", () => {
+    const roadmap = [
+      stage("Prepare RFQ", {
+        actualStartDate: "2026-04-15",
+        actualEndDate: "2026-04-23",
+        gregorianDate: "2026-04-15",
+        plannedStartDate: "2026-04-15",
+        plannedEndDate: "2026-04-23",
+        status: "COMPLETED",
+      }),
+      stage("Evaluation", {
+        actualStartDate: "2026-04-24",
+        actualEndDate: "2026-05-10",
+        gregorianDate: "2026-04-24",
+        plannedStartDate: "2026-04-24",
+        plannedEndDate: "2026-05-05",
+        status: "COMPLETED",
+      }),
+    ];
+    const act = roadmapActivity("Evaluation", roadmap);
+    const tracking = createInitialActivityTrackingRecord(
+      "ETH-AGP2-2024",
+      "PLAN-1",
+      act,
+    );
+
+    const resolved = resolveRoadmapStageDelays(
+      roadmap,
+      (entry) =>
+        tracking.stages.find((s) => s.stageName === entry.name) ??
+        defaultStageTracking(act, entry),
+      "2026-12-03",
+    );
+
+    expect(resolved.stages[0].delayDays).toBe(0);
+    expect(resolved.stages[1].delayDays).toBe(5);
+    expect(resolved.maxActiveDelay).toBe(0);
+
+    const current = resolveTrackerCurrentStage(
+      act,
+      (entry) => defaultStageTracking(act, entry),
+      "2026-12-03",
+      "Completed",
+    );
+    expect(current.activeDelayDays).toBe(0);
+    expect(current.delayDays).toBe(0);
   });
 });

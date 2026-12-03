@@ -3,7 +3,7 @@ import type { BackendProject } from "@/lib/projectsApi";
 import { isProjectAssignedToOfficer } from "@/lib/projectsApi";
 import type { AuthUser } from "@/lib/authTypes";
 import type { SystemNotification } from "@/lib/alertsApi";
-import { calculateRealActivityDelay } from "@/features/projects/components/PhaseDelayBreakdownModal";
+import { resolveBackendActivityDelaySummary } from "@/features/activity-tracker/data/officerActivityTracking";
 import type { OfficerAlert } from "./officerData";
 
 export function formatTimeAgo(
@@ -116,6 +116,7 @@ export function formatDelayedActivityAlert(
     code?: string | null;
     description?: string | null;
     currentStage?: string | null;
+    status?: string | null;
     stages?: any[];
     daysOverdue?: number | null;
     delayDays?: number | null;
@@ -129,61 +130,40 @@ export function formatDelayedActivityAlert(
   const actStages =
     act.stages || (act as any).details?.roadmap || (act as any).roadmap || [];
 
-  const delayedStage = actStages.find(
-    (st: any) =>
-      st.status === "DELAYED" ||
-      st.status === "Delayed" ||
-      (currentTime !== null &&
-        !st.isNotApplicable &&
-        !st.notApplicable &&
-        st.status !== "COMPLETED" &&
-        st.status !== "Completed" &&
-        st.status !== "Not Applicable" &&
-        st.status !== "NOT_STARTED" &&
-        st.status !== "Not Started" &&
-        st.status !== "Pending" &&
-        ((st.currentTargetEndDate &&
-          new Date(st.currentTargetEndDate).getTime() < currentTime) ||
-          (st.plannedEndDate &&
-            new Date(st.plannedEndDate).getTime() < currentTime))),
+  const todayIso =
+    currentTime !== null
+      ? new Date(currentTime).toISOString().slice(0, 10)
+      : new Date().toISOString().slice(0, 10);
+  const summary = resolveBackendActivityDelaySummary(
+    {
+      id: act.id,
+      reference: act.reference || undefined,
+      currentStage: act.currentStage,
+      status: act.status || undefined,
+      stages: actStages,
+    },
+    todayIso,
   );
 
   const stageLabel =
-    delayedStage?.stageType?.label ||
-    delayedStage?.name ||
-    delayedStage?.stageName ||
-    act.currentStage ||
-    act.description ||
-    "Procurement Stage Overdue";
+    summary.blockingStageName &&
+    summary.blockingStageName !== "Procurement Stage"
+      ? summary.blockingStageName
+      : act.currentStage || act.description || "Procurement Stage Overdue";
 
   const targetDate =
-    delayedStage?.currentTargetEndDate ||
-    delayedStage?.plannedEndDate ||
-    delayedStage?.actualEndDate ||
+    summary.blockingStageTargetDate ||
+    summary.blockingStagePlannedEndDate ||
     act.periodEnd;
 
-  let delayDays = Number(act.daysOverdue || act.delayDays) || 0;
-  if (targetDate && currentTime !== null) {
-    const diffMs = currentTime - new Date(targetDate).getTime();
-    if (diffMs > 0) {
-      delayDays = Math.max(1, Math.floor(diffMs / (1000 * 60 * 60 * 24)));
-    }
-  }
-
-  // Factor in real phase delay across stages if available
-  if (actStages.length > 0) {
-    const realStageDelay = calculateRealActivityDelay(
-      actStages,
-      currentTime ?? Date.now(),
-    );
-    if (realStageDelay > delayDays) {
-      delayDays = realStageDelay;
-    }
-  }
+  const fallbackDelay = Number(act.daysOverdue || act.delayDays) || 0;
+  const delayDays =
+    currentTime !== null && summary.activeDelayDays > 0
+      ? summary.activeDelayDays
+      : fallbackDelay;
 
   const delayReason =
-    delayedStage?.remarks ||
-    delayedStage?.reason ||
+    summary.blockingStageRemarks ||
     act.remarks ||
     "Pending milestone completion / supplier responsiveness";
 
@@ -347,50 +327,60 @@ export function extractLiveDelayedActivities(
     const isPlanApproved =
       !p.status ||
       p.status === "APPROVED" ||
+      p.status === "FINALLY_APPROVED" ||
       p.status === "MANAGEMENT_APPROVED" ||
       p.status === "UPDATE_REQUESTED";
+    const upperActStatus = String(a.status || "").toUpperCase();
+    const isActFinished =
+      upperActStatus === "COMPLETED" ||
+      upperActStatus === "CANCELLED" ||
+      upperActStatus === "CANCELED" ||
+      upperActStatus === "TERMINATED";
+    if (isActFinished) {
+      return;
+    }
     const isActActive =
-      a.status === "IN_PROGRESS" ||
+      upperActStatus === "IN_PROGRESS" ||
       a.status === "In Progress" ||
-      a.status === "DELAYED" ||
-      a.status === "Delayed" ||
+      upperActStatus === "DELAYED" ||
       (a as any).performanceStatus === "DELAYED";
 
     if (!isPlanApproved && !isActActive) {
       return;
     }
 
-    const realDelay = calculateRealActivityDelay(
-      actStages,
-      currentTime ?? Date.now(),
+    const effectiveNow = currentTime ?? Date.now();
+    const todayIso = new Date(effectiveNow).toISOString().slice(0, 10);
+    const delaySummary = resolveBackendActivityDelaySummary(
+      {
+        ...a,
+        stages: actStages,
+      },
+      todayIso,
+      tracking,
     );
+    if (delaySummary.isClosed) {
+      return;
+    }
 
-    const hasDelayedStage = actStages.some(
-      (st: any) =>
-        st.status === "DELAYED" ||
-        st.status === "Delayed" ||
-        (currentTime !== null &&
-          !st.isNotApplicable &&
-          !st.notApplicable &&
-          st.status !== "COMPLETED" &&
-          st.status !== "Completed" &&
-          st.status !== "Not Applicable" &&
-          st.status !== "NOT_STARTED" &&
-          st.status !== "Not Started" &&
-          st.status !== "Pending" &&
-          // A replanned stage is due on its revised target, not the original
-          // plan, so only fall back to plannedEndDate when it was never revised.
-          Boolean(st.currentTargetEndDate || st.plannedEndDate) &&
-          new Date(st.currentTargetEndDate || st.plannedEndDate).getTime() <
-            currentTime),
-    );
+    // An In Progress stage whose scheduled completion end date is still in
+    // the future is actively running within its planned window.
+    const hasFutureDeadline =
+      delaySummary.blockingStageStatus === "In Progress" &&
+      Boolean(delaySummary.blockingStagePlannedEndDate) &&
+      new Date(delaySummary.blockingStagePlannedEndDate).getTime() >=
+        effectiveNow &&
+      upperActStatus !== "DELAYED" &&
+      (a as any).performanceStatus !== "DELAYED";
+
+    if (hasFutureDeadline) {
+      return;
+    }
 
     const isDelayed =
-      a.status === "DELAYED" ||
-      a.status === "Delayed" ||
+      upperActStatus === "DELAYED" ||
       (a as any).performanceStatus === "DELAYED" ||
-      realDelay > 0 ||
-      hasDelayedStage;
+      delaySummary.activeDelayDays > 0;
 
     if (isDelayed) {
       seenRefs.add(refKey);
@@ -399,8 +389,8 @@ export function extractLiveDelayedActivities(
           ...a,
           stages: actStages,
           delayDays:
-            realDelay > 0
-              ? realDelay
+            delaySummary.activeDelayDays > 0
+              ? delaySummary.activeDelayDays
               : Number((a as any).delayDays || (a as any).daysOverdue) || 0,
         },
         plan: p,

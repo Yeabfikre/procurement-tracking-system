@@ -257,6 +257,10 @@ export function invalidatePlansCache() {
   _cachedPlans = null;
   _cachedPlansTimestamp = 0;
   clearApiCache("/plans");
+  clearApiCache("/activities");
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("moa-pts:plans-invalidated"));
+  }
 }
 
 export async function fetchPlans(forceRefresh = false): Promise<BackendPlan[]> {
@@ -836,20 +840,27 @@ export function mapBackendPlanToOfficerPlanSummary(
                 ? new Date(st.currentTargetStartDate).toISOString().slice(0, 10)
                 : rawPlannedDate || st.gregorianDate || "";
 
+              const hasRevisions = (st.revisions || []).length > 0;
               const dateToUse = isNA
                 ? ""
-                : rawTargetDate || rawPlannedDate || st.gregorianDate || "";
+                : (hasRevisions
+                    ? rawPlannedDate || rawTargetDate
+                    : rawTargetDate || rawPlannedDate) ||
+                  st.gregorianDate ||
+                  "";
 
-              const rawActualDate =
-                st.actualEndDate || st.actualStartDate
-                  ? new Date(st.actualEndDate || st.actualStartDate)
-                      .toISOString()
-                      .slice(0, 10)
-                  : "";
               const isCompleted =
-                st.status === "COMPLETED" || Boolean(st.actualEndDate);
+                st.status === "COMPLETED" ||
+                st.status === "Completed" ||
+                Boolean(st.actualEndDate);
+              const rawActualDate = st.actualEndDate
+                ? new Date(st.actualEndDate).toISOString().slice(0, 10)
+                : isCompleted && st.actualDate
+                  ? String(st.actualDate).slice(0, 10)
+                  : "";
               const isInProgress =
                 st.status === "IN_PROGRESS" ||
+                st.status === "In Progress" ||
                 (Boolean(st.actualStartDate) && !isCompleted);
 
               return {

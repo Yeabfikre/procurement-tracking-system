@@ -806,12 +806,33 @@ export function mapBackendActivityToProcurementActivitySummary(
             ? new Date(s.currentTargetStartDate).toISOString().slice(0, 10)
             : rawPlannedDate || s.gregorianDate || "";
 
+          const hasRevisions = (s.revisions || []).length > 0;
           const greg = isNA
             ? ""
-            : rawTargetDate || rawPlannedDate || s.gregorianDate || "";
+            : (hasRevisions
+                ? rawPlannedDate || rawTargetDate
+                : rawTargetDate || rawPlannedDate) ||
+              s.gregorianDate ||
+              "";
           const eth = isNA
             ? ""
             : s.ethiopianDate || toEthiopianDateString(greg);
+
+          const isCompleted =
+            s.status === "COMPLETED" ||
+            s.status === "Completed" ||
+            Boolean(s.actualEndDate);
+          const isInProgress =
+            s.status === "IN_PROGRESS" ||
+            s.status === "In Progress" ||
+            (Boolean(s.actualStartDate) && !isCompleted);
+          const rawActualDate = isNA
+            ? ""
+            : s.actualEndDate
+              ? new Date(s.actualEndDate).toISOString().slice(0, 10)
+              : isCompleted && s.actualDate
+                ? String(s.actualDate).slice(0, 10)
+                : "";
 
           return {
             id: s.id,
@@ -830,19 +851,41 @@ export function mapBackendActivityToProcurementActivitySummary(
               `Stage ${s.sequence || idx + 1}`,
             notApplicable: isNA,
             remarks: s.remarks || "",
-            status: isNA ? "Not Applicable" : s.status || "Not Started",
+            status: isNA
+              ? "Not Applicable"
+              : isCompleted
+                ? "Completed"
+                : isInProgress
+                  ? "In Progress"
+                  : s.status === "DELAYED" || s.status === "Delayed"
+                    ? "Delayed"
+                    : "Not Started",
             actualStartDate: s.actualStartDate
               ? new Date(s.actualStartDate).toISOString().slice(0, 10)
               : undefined,
             actualEndDate: s.actualEndDate
               ? new Date(s.actualEndDate).toISOString().slice(0, 10)
               : undefined,
+            actualDate: rawActualDate || undefined,
             plannedEndDate: s.plannedEndDate
               ? new Date(s.plannedEndDate).toISOString().slice(0, 10)
               : undefined,
             currentTargetEndDate: s.currentTargetEndDate
               ? new Date(s.currentTargetEndDate).toISOString().slice(0, 10)
               : undefined,
+            revisions: (s.revisions || []).map((r: any) => ({
+              revisionNo: r.revisionNo,
+              revisedStartDate: r.revisedStartDate
+                ? new Date(r.revisedStartDate).toISOString().slice(0, 10)
+                : "",
+              revisedEndDate: r.revisedEndDate
+                ? new Date(r.revisedEndDate).toISOString().slice(0, 10)
+                : "",
+              reason: r.reason,
+              createdAt: r.createdAt
+                ? new Date(r.createdAt).toISOString()
+                : "",
+            })),
           };
         })
       : templateRoadmap.map((tpl, idx) => {

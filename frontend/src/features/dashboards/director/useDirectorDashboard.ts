@@ -25,6 +25,10 @@ import {
 import type { UserRole } from "@/types";
 
 import { fetchActivities } from "@/lib/activitiesApi";
+import {
+  readLocalActivityTrackingRecords,
+  type OfficerActivityTrackingRecord,
+} from "@/features/activity-tracker/data/officerActivityTracking";
 
 // Module-level cache to avoid redundant API calls on sidebar navigation
 interface DashboardCache {
@@ -35,6 +39,10 @@ interface DashboardCache {
 }
 let _dashboardCache: DashboardCache | null = null;
 const DASHBOARD_CACHE_TTL_MS = 10 * 1000; // 10 seconds
+
+export function invalidateDirectorDashboardCache() {
+  _dashboardCache = null;
+}
 
 export function useDirectorDashboard(userRole: UserRole = "DIRECTOR") {
   const initialProjects =
@@ -60,10 +68,30 @@ export function useDirectorDashboard(userRole: UserRole = "DIRECTOR") {
   const [selectedProject, setSelectedProject] = useState("ALL");
   const [selectedStatus, setSelectedStatus] = useState("ALL");
   const [currentTime, setCurrentTime] = useState<number>(0);
+  const [trackingRecords, setTrackingRecords] = useState<
+    OfficerActivityTrackingRecord[]
+  >([]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => setCurrentTime(Date.now()), 0);
-    return () => window.clearTimeout(timer);
+    const syncTracking = () => {
+      setCurrentTime(Date.now());
+      setTrackingRecords(readLocalActivityTrackingRecords());
+    };
+    const timer = window.setTimeout(syncTracking, 0);
+    const handleInvalidated = () => {
+      invalidateDirectorDashboardCache();
+      syncTracking();
+    };
+    window.addEventListener("moa-pts:plans-invalidated", handleInvalidated);
+    window.addEventListener("storage", handleInvalidated);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener(
+        "moa-pts:plans-invalidated",
+        handleInvalidated,
+      );
+      window.removeEventListener("storage", handleInvalidated);
+    };
   }, []);
 
   useEffect(() => {
@@ -203,8 +231,8 @@ export function useDirectorDashboard(userRole: UserRole = "DIRECTOR") {
 
   // Critical Delays
   const criticalDelaysLive = useMemo(
-    () => computeCriticalDelays(filteredPlans, currentTime),
-    [filteredPlans, currentTime],
+    () => computeCriticalDelays(filteredPlans, currentTime, trackingRecords),
+    [filteredPlans, currentTime, trackingRecords],
   );
   const criticalDelaysCount = criticalDelaysLive.length;
 

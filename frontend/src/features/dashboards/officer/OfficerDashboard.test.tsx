@@ -605,4 +605,48 @@ describe("Real Data Synchronization - Officer Dashboard & Alerts Center", () => 
     expect(actAlert?.referenceLine).toBe("ET-MOA-44390");
     expect(actAlert?.statusLine).not.toBe(actAlert?.referenceLine);
   });
+
+  it("extracts blocking Not Started execution delays and syncs overdue days with Activity Tracker", () => {
+    const dec03 = new Date("2026-12-03T12:00:00Z").getTime();
+    const mockPlans: any[] = [
+      {
+        id: "plan-supp",
+        status: "UPDATE_REQUESTED",
+        project: { code: "ETH-AGP2-2024" },
+        activities: [
+          {
+            id: "act-supp-03",
+            reference: "MOA/AGP2/RFQ/G-SUPP-03/2024",
+            description:
+              "Procurement of Portable Digital Grain Moisture Meters and Sampling Probes (120 Sets)",
+            status: "PLANNED",
+            stages: [
+              {
+                sequence: 1,
+                status: "NOT_STARTED",
+                isNotApplicable: false,
+                plannedStartDate: "2026-07-18T00:00:00.000Z",
+                plannedEndDate: "2026-08-01T00:00:00.000Z",
+                currentTargetStartDate: "2026-07-18T00:00:00.000Z",
+                currentTargetEndDate: "2026-08-01T00:00:00.000Z",
+                stageType: { label: "Draft Request for Quotations" },
+              },
+            ],
+          },
+        ],
+      },
+    ];
+
+    const liveDelayed = extractLiveDelayedActivities(mockPlans, dec03, [], []);
+    expect(liveDelayed).toHaveLength(1);
+    expect(liveDelayed[0].act.delayDays).toBe(138);
+
+    const alert = formatDelayedActivityAlert(
+      liveDelayed[0].act,
+      "ETH-AGP2-2024",
+      dec03,
+    );
+    expect(alert.statusLine).toBe("138 Day(s) Overdue");
+    expect(alert.detailLine).toBe("Draft Request for Quotations");
+  });
 });

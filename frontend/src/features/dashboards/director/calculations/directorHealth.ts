@@ -1,4 +1,8 @@
 import type { BackendPlan } from "@/lib/plansApi";
+import {
+  resolveBackendActivityDelaySummary,
+  type OfficerActivityTrackingRecord,
+} from "@/features/activity-tracker/data/officerActivityTracking";
 import type {
   CriticalDelay,
   DirectorateHealthMetrics,
@@ -9,60 +13,68 @@ import type {
 // under-review plans have not started their schedules.
 const EXECUTION_PLAN_STATUSES = new Set([
   "APPROVED",
+  "FINALLY_APPROVED",
   "MANAGEMENT_APPROVED",
   "UPDATE_REQUESTED",
 ]);
-const FINISHED_ACTIVITY_STATUSES = new Set(["COMPLETED", "CANCELLED"]);
+const FINISHED_ACTIVITY_STATUSES = new Set([
+  "COMPLETED",
+  "CANCELLED",
+  "CANCELED",
+  "TERMINATED",
+]);
 const CRITICAL_DELAY_DAYS = 7;
 
 /**
- * Identify critical delays (>7 days past scheduled end date)
+ * Identify critical delays (>7 days past effective target date) using the
+ * shared Activity Tracker delay resolution so Dashboard counts and Activity
+ * Tracker views stay in sync.
  */
 export function computeCriticalDelays(
   filteredPlans: BackendPlan[],
   currentTime: number,
+  trackingRecords: readonly OfficerActivityTrackingRecord[] = [],
 ): CriticalDelay[] {
   const delays: CriticalDelay[] = [];
-  const now = currentTime;
+  if (!currentTime) return delays;
+  const todayIso = new Date(currentTime).toISOString().slice(0, 10);
 
   for (const plan of filteredPlans) {
     if (!EXECUTION_PLAN_STATUSES.has(String(plan.status))) continue;
     for (const act of plan.activities || []) {
       if (FINISHED_ACTIVITY_STATUSES.has(String(act.status))) continue;
-      const delayedStage = (act.stages || []).find((s: any) => {
-        if (s.isNotApplicable || s.status === "COMPLETED") return false;
-        if (s.status === "DELAYED") return true;
-        const deadline = s.currentTargetEndDate || s.plannedEndDate;
-        if (deadline && now && new Date(deadline).getTime() < now) {
-          return true;
-        }
-        return false;
-      });
+      const tracking = trackingRecords.find(
+        (tr) =>
+          (act.reference &&
+            tr.activityReference.trim().toLowerCase() ===
+              act.reference.trim().toLowerCase()) ||
+          tr.activityReference.trim().toLowerCase() ===
+            String(act.id || "")
+              .trim()
+              .toLowerCase(),
+      );
+      const summary = resolveBackendActivityDelaySummary(
+        act as any,
+        todayIso,
+        tracking,
+      );
+      if (summary.isClosed) continue;
 
-      if (act.status === "DELAYED" || delayedStage) {
+      const hasExplicitDelayWithoutDate =
+        summary.activeDelayDays === 0 &&
+        String(act.status) === "DELAYED" &&
+        !summary.blockingStageTargetDate &&
+        !summary.blockingStagePlannedEndDate;
+
+      if (
+        summary.activeDelayDays > CRITICAL_DELAY_DAYS ||
+        hasExplicitDelayWithoutDate
+      ) {
         const deadline =
-          delayedStage?.currentTargetEndDate ||
-          delayedStage?.plannedEndDate ||
-          plan.createdAt;
-        const daysOverdue =
-          deadline && now
-            ? Math.max(
-                1,
-                Math.round(
-                  (now - new Date(deadline).getTime()) / (1000 * 60 * 60 * 24),
-                ),
-              )
-            : 0;
-        const stageDeadline =
-          delayedStage?.currentTargetEndDate || delayedStage?.plannedEndDate;
-        // Only delays beyond the threshold are critical (when the stage
-        // deadline is known; an explicit DELAYED status without dates counts).
-        if (stageDeadline && daysOverdue <= CRITICAL_DELAY_DAYS) continue;
-
-        const stageLabel =
-          delayedStage?.stageType?.label ||
-          (delayedStage as any)?.name ||
-          "Delayed Stage";
+          summary.blockingStageTargetDate ||
+          summary.blockingStagePlannedEndDate ||
+          plan.createdAt ||
+          "";
 
         delays.push({
           id: act.id,
@@ -70,9 +82,9 @@ export function computeCriticalDelays(
           fullTitle: act.description || "Procurement Activity",
           projectName: plan.project?.name || plan.title || "Project",
           directorate: plan.project?.name || plan.organization || "—",
-          delayDetail: stageLabel,
-          stageName: stageLabel,
-          daysOverdue,
+          delayDetail: summary.blockingStageName,
+          stageName: summary.blockingStageName,
+          daysOverdue: summary.activeDelayDays,
           status: "Delayed",
           assignedOfficer:
             plan.creator?.displayName ||
@@ -80,13 +92,13 @@ export function computeCriticalDelays(
             "Assigned Officer",
           plannedCompletionDate: deadline ? deadline.slice(0, 10) : "",
           currentBottleneck:
-            delayedStage?.remarks || "Pending stage completion",
+            summary.blockingStageRemarks || "Pending stage completion",
         });
       }
     }
   }
 
-  return delays;
+  return delays.sort((left, right) => right.daysOverdue - left.daysOverdue);
 }
 
 /**

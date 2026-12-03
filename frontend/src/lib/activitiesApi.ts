@@ -272,6 +272,7 @@ export async function updateStageDates(
     `/activities/${encodeURIComponent(activityId)}/stages/${encodeURIComponent(stageId)}`,
     data,
   );
+  invalidatePlansCache();
 }
 
 export async function recordActualStageDates(
@@ -283,6 +284,7 @@ export async function recordActualStageDates(
     `/activities/${encodeURIComponent(activityId)}/stages/${encodeURIComponent(stageId)}/actual`,
     data,
   );
+  invalidatePlansCache();
 }
 
 export async function replanStage(
@@ -294,4 +296,5 @@ export async function replanStage(
     `/activities/${encodeURIComponent(activityId)}/stages/${encodeURIComponent(stageId)}/replan`,
     data,
   );
+  invalidatePlansCache();
 }

@@ -6,14 +6,14 @@ import {
   PaginationControls,
 } from "@/components/dashboard/ListPagination";
 import {
-  calculateDelayDays,
   defaultStageTracking,
   createInitialActivityTrackingRecord,
-  effectiveTargetDate,
   findActivityTrackingRecord,
   latestReachedRoadmapStage,
   OFFICER_ACTIVITY_TRACKING_STORAGE_KEY,
   parseActivityTrackingRecords,
+  resolveActivityDelayDays,
+  resolveTrackerCurrentStage,
   upsertActivityTrackingRecord,
   type ActivityStageTracking,
   type OfficerActivityTrackingRecord,
@@ -280,6 +280,7 @@ export function OfficerActivityTrackerView({
       OFFICER_ACTIVITY_TRACKING_STORAGE_KEY,
       JSON.stringify(nextRecords),
     );
+    window.dispatchEvent(new Event("moa-pts:plans-invalidated"));
   }
 
   if (selectedItem) {
@@ -442,80 +443,12 @@ interface TrackerStageSnapshot {
   targetDate: TrackingDateValue;
 }
 
-export function trackerCurrentStage(
+function trackerClosedStatus(
   item: OfficerTrackedActivityItem,
-  todayIso = new Date().toISOString().slice(0, 10),
-): TrackerStageSnapshot {
-  const roadmap = item.activity.details?.roadmap ?? [];
-
-  if (roadmap.length === 0) {
-    return {
-      delayDays: null,
-      name: item.activity.currentStage,
-      originalDate: emptyTrackingDate(),
-      status:
-        item.activity.status === "Completed"
-          ? "Completed"
-          : item.activity.status === "Not Started"
-            ? "Not Started"
-            : "In Progress",
-      targetDate: emptyTrackingDate(),
-    };
-  }
-
-  const inProgressStage = roadmap.find(
-    (stage) => resolvedStageTracking(item, stage).status === "In Progress",
-  );
-  const declaredStage = roadmap.find(
-    (stage) => stage.name === item.activity.currentStage,
-  );
-  const usableDeclaredStage =
-    declaredStage &&
-    !["Completed", "Not Applicable"].includes(
-      resolvedStageTracking(item, declaredStage).status,
-    )
-      ? declaredStage
-      : undefined;
-  const firstIncompleteStage = roadmap.find(
-    (stage) =>
-      !["Completed", "Not Applicable"].includes(
-        resolvedStageTracking(item, stage).status,
-      ),
-  );
-  const selectedStage =
-    (isFinallyApprovedPlan(item.plan)
-      ? latestReachedRoadmapStage(
-          roadmap,
-          (stage) => resolvedStageTracking(item, stage),
-          (stage) =>
-            item.tracking.stages.find(
-              (tracking) => tracking.stageName === stage.name,
-            )?.actualDate?.gregorian,
-        )
-      : undefined) ??
-    inProgressStage ??
-    usableDeclaredStage ??
-    firstIncompleteStage ??
-    [...roadmap].reverse().find((stage) => !stage.notApplicable) ??
-    roadmap[roadmap.length - 1];
-  const tracking = resolvedStageTracking(item, selectedStage);
-  const originalDate = dateFromStage(selectedStage);
-
-  return {
-    delayDays: calculateDelayDays(originalDate, tracking, todayIso),
-    name: selectedStage.name,
-    originalDate,
-    status: tracking.status,
-    targetDate: effectiveTargetDate(originalDate, tracking),
-  };
-}
-
-export function trackerDisplayStatus(
-  item: OfficerTrackedActivityItem,
-  todayIso = new Date().toISOString().slice(0, 10),
-): TrackerDisplayStatus {
+): "Completed" | "Terminated" | undefined {
   if (
     item.tracking.processStatus === "Canceled" ||
+    item.activity.status === "Cancelled" ||
     hasCompletedRoadmapStage(item, "contract termination")
   ) {
     return "Terminated";
@@ -528,6 +461,56 @@ export function trackerDisplayStatus(
     hasCompletedRoadmapStage(item, "contract completion")
   ) {
     return "Completed";
+  }
+
+  return undefined;
+}
+
+export function trackerCurrentStage(
+  item: OfficerTrackedActivityItem,
+  todayIso = new Date().toISOString().slice(0, 10),
+): TrackerStageSnapshot {
+  const roadmap = item.activity.details?.roadmap ?? [];
+
+  if (roadmap.length === 0) {
+    const closedStatus = trackerClosedStatus(item);
+    return {
+      delayDays: null,
+      name: item.activity.currentStage,
+      originalDate: emptyTrackingDate(),
+      status:
+        closedStatus === "Completed" || item.activity.status === "Completed"
+          ? "Completed"
+          : item.activity.status === "Not Started"
+            ? "Not Started"
+            : "In Progress",
+      targetDate: emptyTrackingDate(),
+    };
+  }
+
+  const resolved = resolveTrackerCurrentStage(
+    item.activity,
+    (stage) => resolvedStageTracking(item, stage),
+    todayIso,
+    trackerClosedStatus(item),
+  );
+
+  return {
+    delayDays: resolved.activeDelayDays,
+    name: resolved.name,
+    originalDate: resolved.originalDate,
+    status: resolved.status,
+    targetDate: resolved.targetDate,
+  };
+}
+
+export function trackerDisplayStatus(
+  item: OfficerTrackedActivityItem,
+  todayIso = new Date().toISOString().slice(0, 10),
+): TrackerDisplayStatus {
+  const closedStatus = trackerClosedStatus(item);
+  if (closedStatus) {
+    return closedStatus;
   }
 
   if (
@@ -559,9 +542,20 @@ export function trackerActivityStatusLabel(
   item: OfficerTrackedActivityItem,
   todayIso = new Date().toISOString().slice(0, 10),
 ): string {
-  return isFinallyApprovedPlan(item.plan)
-    ? trackerCurrentStage(item, todayIso).name
-    : trackerDisplayStatus(item, todayIso);
+  if (isFinallyApprovedPlan(item.plan)) {
+    const roadmap = item.activity.details?.roadmap ?? [];
+    const reached = latestReachedRoadmapStage(
+      roadmap,
+      (stage) => resolvedStageTracking(item, stage),
+      (stage) =>
+        item.tracking.stages.find(
+          (tracking) => tracking.stageName === stage.name,
+        )?.actualDate?.gregorian,
+    );
+    return reached?.name ?? trackerCurrentStage(item, todayIso).name;
+  }
+
+  return trackerDisplayStatus(item, todayIso);
 }
 
 export function trackerIsDueSoon(
@@ -569,7 +563,14 @@ export function trackerIsDueSoon(
   todayIso = new Date().toISOString().slice(0, 10),
 ) {
   const status = trackerDisplayStatus(item, todayIso);
-  if (status !== "In Progress" && status !== "Not Started") return false;
+  if (
+    status === "Completed" ||
+    status === "Terminated" ||
+    status === "Delayed" ||
+    (trackerMaximumActiveDelay(item, todayIso) ?? 0) > 0
+  ) {
+    return false;
+  }
 
   const target = trackerCurrentStage(item, todayIso).targetDate.gregorian;
   if (!target) return false;
@@ -619,17 +620,15 @@ function trackerMaximumActiveDelay(
   item: OfficerTrackedActivityItem,
   todayIso: string,
 ) {
-  const delays = (item.activity.details?.roadmap ?? [])
-    .map((stage) => {
-      const tracking = resolvedStageTracking(item, stage);
-      if (["Completed", "Not Applicable"].includes(tracking.status)) {
-        return 0;
-      }
-      return calculateDelayDays(dateFromStage(stage), tracking, todayIso) ?? 0;
-    })
-    .filter((delay) => delay > 0);
+  const maxDelay = resolveActivityDelayDays(
+    item.activity.details?.roadmap ?? [],
+    (stage) => resolvedStageTracking(item, stage),
+    item.activity.status,
+    trackerClosedStatus(item),
+    todayIso,
+  );
 
-  return delays.length > 0 ? Math.max(...delays) : null;
+  return maxDelay > 0 ? maxDelay : null;
 }
 
 function hasCompletedRoadmapStage(
@@ -678,7 +677,11 @@ function matchesQuickFilter(
 ) {
   const status = trackerDisplayStatus(item, todayIso);
   if (filter === "all") return true;
-  if (filter === "delayed") return status === "Delayed";
+  if (filter === "delayed") {
+    return (
+      status === "Delayed" || (trackerMaximumActiveDelay(item, todayIso) ?? 0) > 0
+    );
+  }
   if (filter === "due-soon") return trackerIsDueSoon(item, todayIso);
   if (filter === "in-progress") return status === "In Progress";
   if (filter === "completed") return status === "Completed";
@@ -816,7 +819,9 @@ function ActivityTrackerList({
       const status = trackerDisplayStatus(item, todayIso);
       const stage = trackerCurrentStage(item, todayIso);
       const dueSoon = trackerIsDueSoon(item, todayIso);
-      const delayed = status === "Delayed";
+      const delayed =
+        status === "Delayed" ||
+        (trackerMaximumActiveDelay(item, todayIso) ?? 0) > 0;
       const searchable = [
         item.activity.reference,
         item.activity.description,
@@ -895,7 +900,9 @@ function ActivityTrackerList({
     (item) => trackerDisplayStatus(item, todayIso) === "Completed",
   ).length;
   const delayedCount = items.filter(
-    (item) => trackerDisplayStatus(item, todayIso) === "Delayed",
+    (item) =>
+      trackerDisplayStatus(item, todayIso) === "Delayed" ||
+      (trackerMaximumActiveDelay(item, todayIso) ?? 0) > 0,
   ).length;
   const inProgressCount = items.filter(
     (item) => trackerDisplayStatus(item, todayIso) === "In Progress",
@@ -1374,7 +1381,9 @@ function TrackerRow({
     ? differenceInIsoDays(todayIso, stage.targetDate.gregorian)
     : null;
   const progress = trackerStageProgress(item);
-  const delay = stage.delayDays;
+  const activeDelay = trackerMaximumActiveDelay(item, todayIso);
+  const hasRoadmap = (item.activity.details?.roadmap?.length ?? 0) > 0;
+  const delay = hasRoadmap ? (activeDelay ?? 0) : stage.delayDays;
   const href =
     "/workspace/activity-tracker?project=" +
     encodeURIComponent(item.project.code) +

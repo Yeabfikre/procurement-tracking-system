@@ -425,7 +425,7 @@ export function PhaseDelayBreakdownModal({
     0,
   );
   const displayTotalDelay =
-    phaseItems.length > 0 ? maxStageDelay : (data.totalDelayDays ?? 0);
+    maxStageDelay > 0 ? maxStageDelay : (data.totalDelayDays ?? 0);
 
   // Identify primary bottleneck stage (only from stages with active delay)
   const delayedPhases = phaseItems.filter((item) => (item.delayDays || 0) > 0);
